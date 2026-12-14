@@ -1,6 +1,7 @@
 #include "NRF52Bluetooth.h"
 #include "BLEDfuSecure.h"
 #include "BluetoothCommon.h"
+#include "DebugConfiguration.h"
 #include "HardwareRNG.h"
 #include "PowerFSM.h"
 #include "configuration.h"
@@ -38,7 +39,7 @@ static uint8_t toRadioBytes[meshtastic_ToRadio_size];
 // Last ToRadio value received from the phone
 static uint8_t lastToRadio[MAX_TO_FROM_RADIO_SIZE];
 
-static uint16_t connectionHandle;
+static uint16_t connectionHandle = BLE_CONN_HANDLE_INVALID;
 static bool passkeyShowing;
 
 class BluetoothPhoneAPI : public PhoneAPI
@@ -84,6 +85,9 @@ void onConnect(uint16_t conn_handle)
 void onDisconnect(uint16_t conn_handle, uint8_t reason)
 {
     LOG_INFO("BLE Disconnected, reason = 0x%x", reason);
+    if (conn_handle == connectionHandle) {
+        connectionHandle = BLE_CONN_HANDLE_INVALID;
+    }
     if (bluetoothPhoneAPI) {
         bluetoothPhoneAPI->close();
     }
@@ -279,11 +283,14 @@ void NRF52Bluetooth::setup()
     Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
     
     #ifdef ENABLE_MONITOR_ASSIST
+    Bluefruit.configCentralBandwidth(BANDWIDTH_NORMAL);
+    extern uint32_t __data_start__[];
     bool ok = Bluefruit.begin(1,1);
     if (ok) {
-        LOG_INFO("Bluefruit nRF52 dual mode OK");
+        LOG_INFO("Bluefruit nRF52 dual mode OK (RAM App Base: 0x%08X)", (uint32_t)__data_start__);
     } else {
-        LOG_INFO("Bluefruit nRF52 dual mode KO");
+        LOG_ERROR("Bluefruit nRF52 dual mode KO: Memoria insuficiente en SoftDevice (RAM App Base actual: 0x%08X)", (uint32_t)__data_start__);
+        return;
     }
     #else
     Bluefruit.begin();
@@ -465,11 +472,11 @@ bool NRF52Bluetooth::onUnwantedPairing(uint16_t conn_handle, uint8_t const passk
 // Disconnect any BLE connections
 void NRF52Bluetooth::disconnect()
 {
-    uint8_t connection_num = Bluefruit.connected();
+    uint16_t handles[BLE_MAX_CONNECTION];
+    uint8_t connection_num = Bluefruit.getConnectedHandles(handles, BLE_MAX_CONNECTION);
     if (connection_num) {
-        // Close all connections. We're only expecting one.
         for (uint8_t i = 0; i < connection_num; i++)
-            Bluefruit.disconnect(i);
+            Bluefruit.disconnect(handles[i]);
 
 #ifdef ENABLE_MONITOR_ASSIST
         // Wait for disconnection (with a timeout to prevent infinite hangs in Dual Role mode)

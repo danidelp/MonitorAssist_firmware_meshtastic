@@ -14,7 +14,7 @@ private:
     // La banda emite cada 0.5s, cada segundo nos llegaran aprox 2 muestras
     static constexpr uint8_t INSTANT_HR_BUFFER_SIZE = HR_MEASUREMENT_PERIOD / 500; 
     static constexpr uint8_t UMBRAL_PULSO_BAJO = 40;  
-    static constexpr uint16_t UMBRAL_PULSO_ALTO = 160; 
+    static constexpr uint16_t UMBRAL_PULSO_ALTO = 140; 
 
     // Instant Heart Rate Buffer and samples
     uint8_t instant_hr_buffer[INSTANT_HR_BUFFER_SIZE] = {0};
@@ -27,10 +27,11 @@ private:
     uint32_t accum_hr_value = 0;
     uint16_t total_accum_hr = 0;
     
-    uint8_t battery_level = 100;
+    volatile uint8_t battery_level = 100;
     bool bleInit = false;
-    bool band_connected = false;
-    bool shutdown_requested = false;
+    volatile bool band_connected = false;
+    volatile bool conn_event_pending = false;
+    volatile bool shutdown_requested = false;
     bool lastRiskState = false;
 
     // FreeRTOS Queue for BPM samples
@@ -48,11 +49,11 @@ public:
     bool init();               
     void shutdown();
     bool isShutdown() const { return shutdown_requested; }
-    void setConnected(bool connected) { band_connected = connected; }
+    void onBleConnectionChange(bool connected);
     bool isConnected() const { return band_connected; }
     bool isGoodSignal() const;  
 
-    // Flujo asíncrono seguro para ISR
+    // Encola la muestra de BPM desde la tarea de callbacks BLE
     void hr_from_callback(uint8_t hr);
     void updateBateryLevel(uint8_t nivel);
     

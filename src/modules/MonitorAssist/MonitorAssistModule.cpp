@@ -29,7 +29,7 @@
 #define EVENT_BUTTON_STOP_EMERGENCY 6
 #define EVENT_BUTTON_MANUAL_EMERGENCY 7
 
-#define TIMEOUT_EMERGENCIA_MS 7200000 // 120 minutos en milisegundos
+#define TIMEOUT_EMERGENCIA_MS MINS_TO_MILIS(120) // 120 minutos en milisegundos =  7.200.000 ms
 
 #define ALERT_CHANNEL_NAME "AssistChann"
 
@@ -81,16 +81,17 @@ void MonitorAssistModule::normalEnter(){
 
       // Forzar el envio de un paquete nada mas entrar en estado normal
       g_monitorAssistInstance->lastSendTime = millis() - INTERVALO_ENVIO_NORMAL_MS;
-
-      // Si volvemos a NORMAL desde EMERGENCY y la pulsera se había desconectado,
-      // el evento de desconexión se ignoró para no abortar la emergencia, saltamos a INIT.
-      if (!g_monitorAssistInstance->hrBandConnected) {
-          LOG_WARN("FSM [normalEnter] HRBand disconnected. Back to INIT STATE...");
-          monitorAssistFSM.trigger(EVENT_HRBAND_DISCONNECT);
-      }
   }
 }
 void MonitorAssistModule::normalState(){
+  if (!g_monitorAssistInstance) return;
+
+  // Evaluado aqui (y no en normalEnter) porque arduino-fsm actualiza m_current_state tras on_enter
+  if (!g_monitorAssistInstance->hrBandConnected) {
+      LOG_WARN("FSM [normalState] HRBand disconnected. Back to INIT STATE...");
+      monitorAssistFSM.trigger(EVENT_HRBAND_DISCONNECT);
+      return;
+  }
 
   static bool first_time_log = true;
   if(first_time_log){
@@ -98,21 +99,19 @@ void MonitorAssistModule::normalState(){
     first_time_log = false;
   } 
   
-  // Envio en modo normal cada 30 minutos
-  if (g_monitorAssistInstance) {
-      uint32_t now = millis();
-      if (now - g_monitorAssistInstance->lastSendTime >= INTERVALO_ENVIO_NORMAL_MS && hrBandSensor) {
-          uint8_t macroBpm = hrBandSensor->getAccumHR();
-          
-          // Evitar mandar el pulso al comienzo del estado normal si aun no se ha estabilizado (0 BPM)
-          // a menos que no estemos conectados a la banda (en cuyo caso sí notificamos la falta de conexion con 0)
-          if (macroBpm > 0 || !g_monitorAssistInstance->hrBandConnected) {
-              uint8_t flags = 0;
-              if (!g_monitorAssistInstance->hrBandConnected) flags |= meshtastic_MonitorAssistFlags_ASSIST_FLAG_HR_DISCONNECTED;
-              LOG_INFO("FSM [normalState] Sending Assist Telemetry. Heart Rate: %d BPM", macroBpm);
-              g_monitorAssistInstance->sendAssistTelemetry(macroBpm, flags);
-              g_monitorAssistInstance->lastSendTime = now;
-          }
+  // Envio en modo normal cada 15 minutos
+  uint32_t now = millis();
+  if (now - g_monitorAssistInstance->lastSendTime >= INTERVALO_ENVIO_NORMAL_MS && hrBandSensor) {
+      uint8_t macroBpm = hrBandSensor->getAccumHR();
+      
+      // Evitar mandar el pulso al comienzo del estado normal si aun no se ha estabilizado (0 BPM)
+      // a menos que no estemos conectados a la banda (en cuyo caso sí notificamos la falta de conexion con 0)
+      if (macroBpm > 0 || !g_monitorAssistInstance->hrBandConnected) {
+          uint8_t flags = 0;
+          if (!g_monitorAssistInstance->hrBandConnected) flags |= meshtastic_MonitorAssistFlags_ASSIST_FLAG_HR_DISCONNECTED;
+          LOG_INFO("FSM [normalState] Sending Assist Telemetry. Heart Rate: %d BPM", macroBpm);
+          g_monitorAssistInstance->sendAssistTelemetry(macroBpm, flags);
+          g_monitorAssistInstance->lastSendTime = now;
       }
   }
 
@@ -122,7 +121,7 @@ void MonitorAssistModule::normalState(){
     g_monitorAssistInstance->alertaManual = true;
     LOG_INFO("FSM [normalState] Button pressed. Trigger manual emergency.");
     monitorAssistFSM.trigger(EVENT_BUTTON_MANUAL_EMERGENCY);
-}
+  }
 }
 void MonitorAssistModule::normalExit()
 {
@@ -178,11 +177,17 @@ void MonitorAssistModule::emergencyState()
   }
 
 
-  // Periodic sending logic in emergency
+  // Evaluar periodicidad de envios en alerta
   uint32_t tiempoEnEmergencia = now - g_monitorAssistInstance->emergenciaStartTimer;
-  uint32_t intervaloActual = (tiempoEnEmergencia < MonitorAssistModule::INTERVALO_ENVIO_ALERTA_SECUNDARIA_MS) 
-                              ? MonitorAssistModule::INTERVALO_ENVIO_ALERTA_INMEDIATA_MS 
-                              : MonitorAssistModule::INTERVALO_ENVIO_ALERTA_SOSTENIDA_MS;
+  uint32_t intervaloActual;
+
+  if (tiempoEnEmergencia < MonitorAssistModule::DURACION_ETAPA_INMEDIATA_MS) {
+      intervaloActual = MonitorAssistModule::INTERVALO_ENVIO_ALERTA_INMEDIATA_MS;
+  } else if (tiempoEnEmergencia < MonitorAssistModule::DURACION_ETAPA_SECUNDARIA_MS) {
+      intervaloActual = MonitorAssistModule::INTERVALO_ENVIO_ALERTA_SECUNDARIA_MS;
+  } else {
+      intervaloActual = MonitorAssistModule::INTERVALO_ENVIO_ALERTA_SOSTENIDA_MS;
+  }
 
   if (now - g_monitorAssistInstance->lastSendTime >= intervaloActual) {
       uint8_t flags = 0;
@@ -210,7 +215,9 @@ void MonitorAssistModule::emergencyExit()
   LOG_INFO("FSM [emergencyExit] Exiting EMERGENCY state");
 
   // Apagar el LED. Meshtastic seguira controlando el led como hasta ahora en su propio hilo.
+  #ifdef PIN_LED1
   digitalWrite(PIN_LED1, !LED_STATE_ON); 
+  #endif
 
   // Parar el sonido del zumbador
   #ifdef PIN_BUZZER
@@ -294,6 +301,13 @@ MonitorAssistModule::MonitorAssistModule()
 }
 
 int32_t MonitorAssistModule::runOnce() {
+#ifndef MONITOR_ASSIST_SENDER
+  // En nodo receptor solo reproducimos alertas sonoras recibidas sin ejecutar la FSM del emisor
+  if (pendingRxAlert != RxAlertSound::NONE) {
+    return stepRxAlertSound();
+  }
+  return INT32_MAX;
+#endif
 
   // El entorno de meshtastic aun no está configurado, esperamos 5 segundos
   if (!service || myNodeInfo.my_node_num == 0) {
@@ -329,10 +343,11 @@ int32_t MonitorAssistModule::runOnce() {
 
   if (monitorAssistFSM.getState() == &stateEmergency) {
       // Si estamos en el estado de emergencia, hacemos parpadear el LED cada 0.4 segundos
-      // Controlamos la frecuencia del parpadeo con el return 500ms del runOnce
       static bool led_estado = false;
       led_estado = !led_estado;
+      #ifdef PIN_LED1
       digitalWrite(PIN_LED1, led_estado ? LED_STATE_ON : !LED_STATE_ON);
+      #endif
 
       // En estado de alarma, hacer sonar el zumbador como si fuera una sirena 
       if (led_estado) {
@@ -342,10 +357,45 @@ int32_t MonitorAssistModule::runOnce() {
       }
       
       return 400;
-  } else {
-      // Modo Normal: No tocamos el LED, dejamos que Meshtastic lo controle
-      return 2000;
   }
+
+  if (pendingRxAlert != RxAlertSound::NONE) {
+      int32_t nextMs = stepRxAlertSound();
+      return (nextMs == INT32_MAX) ? 2000 : nextMs;
+  }
+
+  // Modo Normal: No tocamos el LED, dejamos que Meshtastic lo controle
+  return 2000;
+}
+
+int32_t MonitorAssistModule::stepRxAlertSound() {
+  switch (pendingRxAlert) {
+  case RxAlertSound::FALL:
+      playComboTune();
+      if (++rxAlertStep < 2) {
+          return 300;
+      }
+      break;
+  case RxAlertSound::HR_RISK:
+      playLongBeep();
+      if (++rxAlertStep < 4) {
+          return 150;
+      }
+      break;
+  case RxAlertSound::MANUAL:
+      if (rxAlertStep++ == 0) {
+          playComboTune();
+          return 300;
+      }
+      playLongBeep();
+      break;
+  default:
+      break;
+  }
+
+  pendingRxAlert = RxAlertSound::NONE;
+  rxAlertStep = 0;
+  return INT32_MAX;
 }
 
 int MonitorAssistModule::onFall(const void *arg) {
@@ -439,8 +489,13 @@ void MonitorAssistModule::sendAssistTelemetry(uint8_t bpm, uint8_t flags) {
     return;
   }
 
+  p->to = NODENUM_BROADCAST;
   p->want_ack = false;
-  p->channel = channels.getByName(ALERT_CHANNEL_NAME).index;
+  const auto &ch = channels.getByName(ALERT_CHANNEL_NAME);
+  if (strcasecmp(channels.getGlobalId(ch.index), ALERT_CHANNEL_NAME) != 0) {
+    LOG_WARN("[MonitorAssist] Canal '%s' no encontrado, usando canal primario (%d)", ALERT_CHANNEL_NAME, ch.index);
+  }
+  p->channel = ch.index;
   p->decoded.portnum = meshtastic_PortNum_PRIVATE_APP; 
  
   p->decoded.payload.size = pb_encode_to_bytes(
@@ -473,24 +528,25 @@ bool MonitorAssistModule::handleReceivedProtobuf(
 
   if (esCaida) {
       LOG_INFO("   - Reason: Fall detected.");
-      playComboTune();
-      delay(300);
-      playComboTune();
   }
-  
   if (esRiesgoPulso) {
       LOG_INFO("   - Reason: Heart Rate Risk.");
-      for (int i = 0; i < 4; i++) {
-          playLongBeep();
-          delay(150);
-      }
   }
-
   if (esManual) {
       LOG_INFO("   - Reason: Manual Alert.");
-      playComboTune();
-      delay(300);
-      playLongBeep();
+  }
+
+  if (esCaida) {
+      pendingRxAlert = RxAlertSound::FALL;
+  } else if (esManual) {
+      pendingRxAlert = RxAlertSound::MANUAL;
+  } else if (esRiesgoPulso) {
+      pendingRxAlert = RxAlertSound::HR_RISK;
+  }
+
+  if (pendingRxAlert != RxAlertSound::NONE) {
+      rxAlertStep = 0;
+      setIntervalFromNow(0);
   }
 
   return true;

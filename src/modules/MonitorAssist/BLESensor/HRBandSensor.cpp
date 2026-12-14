@@ -17,12 +17,17 @@ static BLEClientCharacteristic batteryLevel(UUID16_CHR_BATTERY_LEVEL);
 #define HRBAND_NAME "HW9 48857"
 
 static void hr_notify_callback(BLEClientCharacteristic* chr, uint8_t* data, uint16_t len) {
-    
     if (len < 2) return;
     uint8_t flags = data[0];
-    uint8_t bpm = (flags & 0x01) ? (data[2] << 8 | data[1]) : data[1];
-    
-    // Notify the thread to process the new BPM value received from BLE
+    uint16_t raw_bpm = 0;
+    if (flags & 0x01) {
+        if (len < 3) return;
+        raw_bpm = (uint16_t)((data[2] << 8) | data[1]);
+    } else {
+        raw_bpm = data[1];
+    }
+    uint8_t bpm = (raw_bpm > 255) ? 255 : (uint8_t)raw_bpm;
+
     if (hrBandSensor) {
         hrBandSensor->hr_from_callback(bpm);
     }
@@ -31,13 +36,28 @@ static void hr_notify_callback(BLEClientCharacteristic* chr, uint8_t* data, uint
 void HRBandSensor::hr_from_callback(uint8_t hr) {
     last_instant_hr_time = millis();
 
-    // Notificar en la cola de bpms que hay un nuevo dato
+    // Runs in Bluefruit callback task context, not an ISR
     if (q_instant_bpms) {
-        xQueueSendFromISR(q_instant_bpms, &hr, NULL);
+        xQueueSend(q_instant_bpms, &hr, 0);
     }
 }
 
+void HRBandSensor::onBleConnectionChange(bool connected) {
+    band_connected = connected;
+    conn_event_pending = true;
+}
+
 int32_t HRBandSensor::runOnce() {
+    if (conn_event_pending) {
+        conn_event_pending = false;
+        bool connected = band_connected;
+        resetBuffers();
+        lastRiskState = false;
+        bandConnectionObservable.notifyObservers((void*)connected);
+        // Al conectar, esperar 5s para que la banda estabilice las primeras muestras
+        return connected ? 5000 : 500;
+    }
+
     uint8_t hr;
     bool hayDatosNuevos = false;
 
@@ -173,36 +193,27 @@ void HRBandSensor::updateBateryLevel(uint8_t nivel) {
 }
 
 static void connect_callback(uint16_t conn_handle) {
-    
-    // Servicio de frecuencia cardiaca 0x180d y caracteristica de medida 0x2a37
-    // Habilitar las notificaciones
-    if (hrService.discover(conn_handle) && hrMeasurement.discover()) {
-        hrMeasurement.enableNotify();
+    if (!hrService.discover(conn_handle) || !hrMeasurement.discover() || !hrMeasurement.enableNotify()) {
+        LOG_WARN("[HRBandSensor] HR service discovery/notify failed, disconnecting...");
+        Bluefruit.disconnect(conn_handle);
+        return;
     }
-    // Servicio de bateria 0x180f y caracteristica de nivel de bateria 0x2a19
-    // Habilitar las notificaciones
+
     if (batteryService.discover(conn_handle) && batteryLevel.discover()) {
         batteryLevel.enableNotify();
     }
 
+    // Detener el escaner para liberar la radio en Dual Role
+    Bluefruit.Scanner.stop();
+
     if (hrBandSensor) {
-        hrBandSensor->setConnected(true);
-
-        // Detener el escaner para liberar la radio y evitar problemas de concurrencia Dual Role
-        Bluefruit.Scanner.stop();
-
-        // Forzamos al hilo a dormir 5 segundos tras la conexión para dar tiempo a que la cola se llene de muestras
-        // Al encender la banda, esta envía 0s hasta estabilizarse
-        hrBandSensor->setIntervalFromNow(5000);
-        hrBandSensor->bandConnectionObservable.notifyObservers((void*)true);
+        hrBandSensor->onBleConnectionChange(true);
     }
 }
 
 static void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
     if (hrBandSensor) {
-        hrBandSensor->setConnected(false);
-        hrBandSensor->resetBuffers(); 
-        hrBandSensor->bandConnectionObservable.notifyObservers((void*)false);
+        hrBandSensor->onBleConnectionChange(false);
 
         if (hrBandSensor->isShutdown()) {
             return;
@@ -245,6 +256,7 @@ bool HRBandSensor::init() {
 void HRBandSensor::shutdown() {
     LOG_INFO("[HRBandSensor] Shutting down BLE Central operations...");
     shutdown_requested = true;
+    Bluefruit.Scanner.restartOnDisconnect(false);
     Bluefruit.Scanner.stop();
 }
 

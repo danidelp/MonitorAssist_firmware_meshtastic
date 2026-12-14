@@ -28,6 +28,10 @@ private:
     static constexpr uint32_t INTERVALO_ENVIO_ALERTA_SECUNDARIA_MS = MINS_TO_MILIS(2);  // Alerta secundaria cada 2 minutos 
     static constexpr uint32_t INTERVALO_ENVIO_ALERTA_SOSTENIDA_MS = MINS_TO_MILIS(10);  // Alerta sostenida cada 10 minutos 
 
+    // Ventana de duración de las etapas en estado de emergencia
+    static constexpr uint32_t DURACION_ETAPA_INMEDIATA_MS = MINS_TO_MILIS(2);           // 0 a 2 min: etapa inmediata
+    static constexpr uint32_t DURACION_ETAPA_SECUNDARIA_MS = MINS_TO_MILIS(10);         // 2 a 10 min: etapa secundaria
+
     uint32_t emergenciaStartTimer = 0; // Temporizador dela emergencia activa
     
     bool alertaPulsoCardiaco = false;
@@ -60,6 +64,12 @@ private:
     int onButtonPressed(const InputEvent *event);
     bool buttonAbortEmergency = false;
     bool buttonStartManualEmergency = false;
+
+    // Non-blocking sound playback state for received alerts
+    enum class RxAlertSound : uint8_t { NONE, FALL, HR_RISK, MANUAL };
+    RxAlertSound pendingRxAlert = RxAlertSound::NONE;
+    uint8_t rxAlertStep = 0;
+    int32_t stepRxAlertSound();
 
 protected:
     // Callback nativo cuando llega un paquete a nuestro puerto privado

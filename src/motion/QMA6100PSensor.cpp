@@ -51,13 +51,22 @@ void QMA6100PSensor::resetFallState() {
     userImmobile = false;
     last_impact_time = 0;
     first_impact_time = 0;
-    
-    // Reset hardware registers to default values
+
+    // Restaurar umbral y duración nominales y resetear el motor hardware ANY_MOT
     QMA6100PSingleton *sensor = QMA6100PSingleton::GetInstance();
     if (sensor) {
-        sensor->writeRegisterByte(0x2E, UMBRAL_CAIDA_GRAVE);
-        sensor->writeRegisterByte(0x2C, 0x03);
+        sensor->writeRegisterByte(SFE_QMA6100P_MOT_CONF2, UMBRAL_CAIDA_GRAVE);
+        sensor->writeRegisterByte(SFE_QMA6100P_MOT_CONF0, 0x03);
+
+        // Pulso selectivo sobre ANY_MOT_RST_N (Bit 0 de 0x30): 0 -> reset, 1 -> operación normal
+        sensor->writeRegisterByte(SFE_QMA6100P_REG_30, 0x3E);
+        sensor->writeRegisterByte(SFE_QMA6100P_REG_30, 0x3F);
+
+        // Limpieza de seguridad (flush): libera posibles interrupciones latcheadas en INT_ST0
+        uint8_t dummy = 0;
+        sensor->readRegisterRegion(SFE_QMA6100P_INT_ST0, &dummy, 1);
     }
+    QMA6100P_IRQ = false;
 }
 #endif
 
@@ -105,7 +114,6 @@ int32_t QMA6100PSensor::runOnce()
                  
     //     last_spy_time = millis();
     // }
-#endif
 
     // Evaluamos los timeouts de software
     if (fall_detected) {
@@ -133,16 +141,11 @@ int32_t QMA6100PSensor::runOnce()
             // Solo desarmamos si el usuario se ha movido "recientemente" (hace menos de 5s).
             if (millis() - last_impact_time < 5000) {
                 LOG_DEBUG("QMA6100P: User recovered and active. Disarming and restoring original sensitivity...");
-                fall_detected = false;
-                userImmobile = false;
-                
-                if (sensor) {
-                    sensor->writeRegisterByte(0x2E, UMBRAL_CAIDA_GRAVE); // Restaurar umbral principal
-                    sensor->writeRegisterByte(0x2C, 0x03);
-                }
+                resetFallState();
             }
         }
     }
+#endif
 
     // Wake on motion using hardware interrupts - this is the most efficient way to check for motion
     if (QMA6100P_IRQ) {
@@ -229,18 +232,18 @@ void QMA6100PSensor::detectFall()
     }
 
     /*
-        El registro 0x09 te devuelve un solo byte (8 bits). Cada bit es como una pequeña bombilla que la IMU enciende (1) o apaga (0) para indicar qué ha pasado. El mapa de ese byte es este:
-
-        Bit 0: Se enciende si ha habido Inmovilidad (NO_MOT). Valor Hex: 0x01.
-        Bit 1: Se enciende si el primer impacto fue en el eje X. Valor Hex: 0x02.
-        Bit 2: Se enciende si el primer impacto fue en el eje Y. Valor Hex: 0x04.
-        Bit 3: Se enciende si el primer impacto fue en el eje Z. Valor Hex: 0x08.
-        Bits 4 a 7: Otras cosas (signo del impacto, contador de pasos, etc).
+        Mapa de bits del registro INT_ST0 (0x09) según el datasheet del QMA6100P:
+        - Bit 0 (0x01): ANY_MOT_FIRST_X (primer eje en superar el umbral: X)
+        - Bit 1 (0x02): ANY_MOT_FIRST_Y (primer eje en superar el umbral: Y)
+        - Bit 2 (0x04): ANY_MOT_FIRST_Z (primer eje en superar el umbral: Z)
+        - Bit 3 (0x08): ANY_MOT_SIGN (0 = positivo, 1 = negativo)
+        - Bits [5:4]:   Reservados
+        - Bit 6 (0x40): STEP_FLAG
+        - Bit 7 (0x80): NO_MOT (inmovilidad por hardware, no utilizado)
     */
      if (sensor->readRegisterRegion(SFE_QMA6100P_INT_ST0, &int_status, 1)) {
         LOG_INFO("QMA6100P: on detectFall interrupt status is 0x%02X", int_status);
         
-        // Leemos caida del registro de la IMU
         // Leemos impacto del registro de la IMU (Bits 0, 1, 2)
         // 0x07 = 0000 0111 -> X, Y, Z. Ignoramos el bit de signo (Bit 3).
         if (int_status & 0x07) {
@@ -253,9 +256,9 @@ void QMA6100PSensor::detectFall()
                 userImmobile = false;
                 
                 // Subimos la sensibilidad para el suelo.
-                sensor->writeRegisterByte(0x2E, UMBRAL_MOVIMIENTO_POST_CAIDA);
+                sensor->writeRegisterByte(SFE_QMA6100P_MOT_CONF2, UMBRAL_MOVIMIENTO_POST_CAIDA);
                 // Filtro de duración del movimiento a 2 muestras seguidas (0x01) para que sea casi instantáneo.
-                sensor->writeRegisterByte(0x2C, 0x01);
+                sensor->writeRegisterByte(SFE_QMA6100P_MOT_CONF0, 0x01);
             } else {
                 // MOVIMIENTO DESPUÉS DE LA CAÍDA
                 // La persona se está moviendo (intentando levantarse). Reseteamos el contador de 15s.
@@ -400,119 +403,91 @@ bool QMA6100PSingleton::setWakeOnMotion()
 #ifdef ENABLE_MONITOR_ASSIST
 
 /**
-     * @brief Configuración de los Registros del QMA6100P para Detección de Caídas
-     * 
-     * Esta función configura el motor de hardware interno del acelerómetro. 
-     * El QMA6100P trabaja calculando la "Pendiente" o "Delta" de aceleración 
-     * entre muestras consecutivas, lo que lo hace inmune a la gravedad estática.
-     * Estamos trabajando en una escala de ±32g (1G = 256 LSB).
-     * 
-     * === REGISTROS DE UMBRALES Y TIEMPOS ===
-     * 
-     * 1. 0x2E (MOTION_CFG2) - Umbral de Impacto (ANY_MOT_TH):
-     *    - Define el delta de aceleración necesario para detectar un golpe.
-     *    - En modo ±32g, cada unidad Hexadecimal equivale a 32mG.
-     *    - Ej: 0x0E (14) -> 14 * 32 = 448 mG (Ideal para no saltar al sentarse).
-     * 
-     * 2. 0x2D (MOTION_CFG1) - Umbral de Quietud (NO_MOT_TH):
-     *    - Define el movimiento máximo permitido mientras se considera "Quieto".
-     *    - En modo ±32g, cada unidad Hexadecimal equivale a 16mG.
-     *    - Ej: 0x10 (16) -> 16 * 16 = 256 mG (Permite moverse suavemente en el suelo).
-     * 
-     * 3. 0x2C (MOTION_CFG0) - Duraciones (NO_MOT_DUR / ANY_MOT_DUR):
-     *    - Bits [7:2]: Segundos de inmovilidad necesarios (N+1). 
-     *      Ej: 0x38 (Bits a 14) -> 14 + 1 = 15 Segundos.
-     *    - Bits [1:0]: Muestras de impacto necesarias (00 = instantáneo).
-     * 
-     * 4. 0x2F (MOTION_CFG3):
-     *    - Escribimos 0x40 para activar el bit ANY_MOT_IN_SEL. Esto hace que
-     *      los umbrales se escalen dinámicamente según si el chip está en ±2g o ±32g.
-     * 
-     * === REGISTROS DE CONTROL DE INTERRUPCIONES ===
-     * 
-     * 5. 0x18 (INT_EN2) - Habilitación de Motores:
-     *    - Bits [7:5]: Activan la quietud (NO_MOT) en los ejes Z, Y, X.
-     *    - Bits [2:0]: Activan el impacto (ANY_MOT) en los ejes Z, Y, X.
-     *    - Valor 0xE7 (11100111) -> Activa todos los ejes en ambas funciones.
-     * 
-     * 6. 0x1A (INT_MAP1) - Ruteo al Pin Físico:
-     *    - Bit 7: Manda la alerta de Quietud al Pin INT1.
-     *    - Bit 0: Manda la alerta de Impacto al Pin INT1.
-     *    - Valor 0x81 (10000001) -> Despierta a nuestro ESP32 ante cualquiera de las dos.
-     * 
-     * === REGISTRO DE LECTURA (En detectFall) ===
-     * 
-     * 7. 0x09 (INT_ST0) - Estado de la Interrupción (El chivato):
-     *    - Bit 0 (0x01): Vale 1 si el chip lleva quieto el tiempo configurado.
-     *    - Bits 1 a 3 (0x0E): Valen 1 si el chip ha sentido un impacto en X, Y o Z.
-     *    - NOTA: Este registro se limpia (Latch reset) automáticamente al leerlo.
-     */
+ * @brief Configura los registros internos del QMA6100P para la detección de caídas (MonitorAssist).
+ *
+ * Habilita únicamente el motor hardware ANY_MOTION en modo diferencial/pendiente (Slope)
+ * sobre los ejes X, Y y Z, ignorando así la gravedad estática y los offsets. La detección de
+ * inmovilidad post-caída se delega a los temporizadores software en runOnce(), por lo que el
+ * motor hardware NO_MOT permanece deshabilitado.
+ *
+ * Secuencia de configuración:
+ * 1. Motores y parámetros de movimiento (0x30, 0x2F, 0x2E, 0x2D, 0x2C): modo Slope, umbral
+ *    inicial UMBRAL_CAIDA_GRAVE y filtro de duración de 4 muestras (~40 ms a ~100 Hz).
+ * 2. Configuración eléctrica del pin INT1 (0x20): salida Push-Pull y lógica Active Low.
+ * 3. Enrutado y habilitación de interrupciones (0x1A, 0x18): mapeo de ANY_MOT al pin INT1.
+ * 4. Limpieza de seguridad (flush): lectura de INT_ST0 (0x09) y borrado de QMA6100P_IRQ.
+ *
+ * @return true si todos los registros se configuraron correctamente, false ante fallo I2C.
+ */
 bool QMA6100PSingleton::setFallDetection()
 {
-LOG_INFO("QMA6100P [MonitorAssist]: Configuring fall detection...");
+    LOG_INFO("QMA6100P [MonitorAssist]: Configuring fall detection...");
 
-    // 0. Desbloquear motores y activar Filtros (Registro 0x30)
-    // 0x3B = 0011 1011 -> Motores ENCENDIDOS (incluyendo ANY_MOT en Bit 3). Filtros ACTIVADOS (Bit 2 a 0).
-    if (!writeRegisterByte(SFE_QMA6100P_REG_30, 0x3B)) {
-        LOG_WARN("QMA6100P: Error configuring engine reset");
+    // 1. Configuración de motores y filtros (0x30 / RST_MOTION_CFG)
+    // 0x3F = 0011 1111 (valor por defecto): MO_BP_LPF=0 y STEP_BP_LPF=0 (filtros LPF/HPF activos),
+    // bits reservados [4:3]=11 y todos los *_RST_N=1 en operación normal (NO_MOT se deshabilita en INT_EN2).
+    if (!writeRegisterByte(SFE_QMA6100P_REG_30, 0x3F)) {
+        LOG_WARN("QMA6100P: Error configuring motion engines (0x30)");
         return false;
     }
 
-    // 1. Activar interrupciones de Impacto (Any-Motion) (Registro 0x18)
-    // 0x07 = 0000 0111 -> Desactivamos el inútil NO_MOT. Solo ANY_MOT.
-    if (!writeRegisterByte(SFE_QMA6100P_INT_EN2, 0x07)) {
-        LOG_WARN("QMA6100P: Error configuring Fall interrupt enable");
+    // 2. Parámetros del detector de movimiento (0x2F, 0x2E, 0x2D, 0x2C)
+    // 0x2F (MOT_CONF3): 0x00 -> Modo diferencial/pendiente (Slope), inmune a la gravedad estática.
+    if (!writeRegisterByte(SFE_QMA6100P_MOT_CONF3, 0x00)) {
+        LOG_WARN("QMA6100P: Error configuring Any-Motion mode (0x2F)");
         return false;
     }
 
-    // 2. Mapeo de Interruptores (Registro 0x19 / SFE_QMA6100P_INT_MAP1)
-    // Bit 0: ANY_MOT al Pin INT1 (0x01)
+    // 0x2E (MOT_CONF2): Umbral de impacto inicial (ANY_MOT_TH). En modo Slope, 16 LSB por unidad.
+    if (!writeRegisterByte(SFE_QMA6100P_MOT_CONF2, UMBRAL_CAIDA_GRAVE)) {
+        LOG_WARN("QMA6100P: Error configuring fall threshold (0x2E)");
+        return false;
+    }
+
+    // 0x2D (MOT_CONF1): Limpieza del umbral NO_MOT (motor deshabilitado, gestión por software).
+    if (!writeRegisterByte(SFE_QMA6100P_MOT_CONF1, 0x00)) {
+        LOG_WARN("QMA6100P: Error clearing No-Motion threshold (0x2D)");
+        return false;
+    }
+
+    // 0x2C (MOT_CONF0): ANY_MOT_DUR = 0x03 (4 muestras consecutivas a ~100 Hz ≈ 40 ms)
+    // para filtrar golpes secos muy breves y evitar falsos positivos.
+    if (!writeRegisterByte(SFE_QMA6100P_MOT_CONF0, 0x03)) {
+        LOG_WARN("QMA6100P: Error configuring Any-Motion duration (0x2C)");
+        return false;
+    }
+
+    // 3. Configuración eléctrica del pin INT1 (0x20)
+    // Forzamos Push-Pull (Bit 1 = 0) y Active Low (Bit 0 = 0) para garantizar un flanco de bajada limpio.
+    uint8_t int_conf = 0;
+    if (!readRegisterRegion(SFE_QMA6100P_INTPINT_CONF, &int_conf, 1)) {
+        LOG_WARN("QMA6100P: Error reading INT1 pin config (0x20)");
+        return false;
+    }
+    int_conf = (int_conf & 0xFC) | 0x00;
+    if (!writeRegisterByte(SFE_QMA6100P_INTPINT_CONF, int_conf)) {
+        LOG_WARN("QMA6100P: Error writing INT1 pin config (0x20)");
+        return false;
+    }
+
+    // 4. Enrutado y habilitación de interrupciones (0x1A, 0x18)
+    // 0x1A (INT_MAP1): Bit 0 = 1 -> Enruta ANY_MOT al pin físico INT1.
     if (!writeRegisterByte(SFE_QMA6100P_INT_MAP1, 0x01)) {
-        LOG_WARN("QMA6100P: Error configuring INT1 map");
+        LOG_WARN("QMA6100P: Error configuring INT1 map (0x1A)");
         return false;
     }
 
-    // 3. Any-Motion Select (Registro 0x2F)
-    // 0x00 -> Usa el modo Differential/Slope (Ignora la gravedad y se centra en los picos).
-    if (!writeRegisterByte(0x2F, 0x00)) {
-        LOG_WARN("QMA6100P: Error configuring Any-Motion Select");
+    // 0x18 (INT_EN2): 0x07 (0000 0111) -> Habilita solo ANY_MOT en los ejes X, Y y Z.
+    if (!writeRegisterByte(SFE_QMA6100P_INT_EN2, 0x07)) {
+        LOG_WARN("QMA6100P: Error enabling Any-Motion interrupts (0x18)");
         return false;
     }
 
-    // 4. Umbral de Impacto G (Registro 0x2E)
-    // En modo Slope, el multiplicador es de 16 LSB por unidad.
-    // Usamos la macro configurable definida al principio del fichero.
-    if (!writeRegisterByte(0x2E, UMBRAL_CAIDA_GRAVE)) {
-        LOG_WARN("QMA6100P: Error configuring High-G threshold");
-        return false;
-    }
-
-    // (Limpieza: Apagamos NO_MOT completamente en el registro 0x30 y 0x2D)
-    writeRegisterByte(0x30, 0x1B); // Desactivar filtros de quietud rotos
-    writeRegisterByte(0x2D, 0x00); // 0 umbral
-    
-    // 4.1 ANY_MOT_DUR (Registro 0x2C)
-    // El filtro anti-falsos-positivos. Los bits [1:0] son ANY_MOT_DUR.
-    // Si vale 0, CUALQUIER pico de 1 milisegundo (golpear la mesa con la uña) dispara la alarma.
-    // Ponemos 0x03 (4 muestras consecutivas). Como lee a ~100Hz, el golpe debe durar al menos ~40ms 
-    // para ser considerado válido. Las caídas humanas son largas, los golpes secos son cortos.
-    writeRegisterByte(0x2C, 0x03);
-
-    // 5. Corregir polaridad del pin INT1 (Registro 0x20)
-    // Forzamos Push-Pull y Active Low (Bit 1=0, Bit 0=0) = 0x00.
-    // Push-Pull asegura que el chip tiene fuerza para bajar el pin a 0 físicamente.
-    uint8_t int_conf;
-    if (readRegisterRegion(0x20, &int_conf, 1)) {
-        int_conf = (int_conf & 0xFC) | 0x00; // Bit 1=0 (Push-Pull), Bit 0=0 (Active Low)
-        writeRegisterByte(0x20, int_conf);
-    }
-
-    // 9. Limpieza de seguridad (Flush)
-    // Leemos el registro de estado una vez para asegurar que el pin físico INT1 
-    // se desatasca y vuelve a su estado normal tras el arranque.
-    uint8_t dummy;
+    // 5. Limpieza de seguridad (Flush)
+    // Lee INT_ST0 (0x09) para liberar posibles interrupciones latcheadas durante el arranque.
+    uint8_t dummy = 0;
     readRegisterRegion(SFE_QMA6100P_INT_ST0, &dummy, 1);
-    QMA6100P_IRQ = false; // Limpiamos la variable de software por si acaso
+    QMA6100P_IRQ = false;
 
     return true;
 }
